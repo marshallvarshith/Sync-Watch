@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Movie Night</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column}
+header{display:flex;flex-wrap:wrap;gap:6px;padding:6px;align-items:center}
+button,input{font:inherit;padding:7px 10px;border-radius:6px;border:1px solid #444;background:#222;color:#eee;max-width:100%}
+main{flex:1;min-height:0;display:grid;grid-template-columns:3fr 1fr;grid-template-rows:2fr 3fr;gap:6px;padding:6px}
+#stage{grid-row:1/3;background:#000;position:relative;min-height:0}
+#stage>*{position:absolute;inset:0;width:100%;height:100%}
+#friend{width:100%;height:100%;object-fit:cover;background:#000;min-height:0}
+#chat{display:flex;flex-direction:column;min-height:0;background:#1a1a1a}
+#log{flex:1;overflow:auto;padding:6px;overflow-wrap:anywhere}
+form{display:flex}form input{flex:1;min-width:0}
+@media (orientation:portrait){main{grid-template-columns:1fr;grid-template-rows:2fr 1.3fr 2fr}#stage{grid-row:auto}}
+</style></head><body>
+<header>
+ <button id="start">Create room</button>
+ <input id="yt" placeholder="Paste YouTube link"><button id="load">Load</button>
+ <input id="file" type="file" accept="video/*,.mkv">
+ <button id="share">Share tab</button>
+ <button id="sync">Sync friend to me</button>
+ <button id="cam">Camera off</button><button id="mic">Mic off</button>
+ <span id="status">Not connected</span>
+</header>
+<main>
+ <div id="stage"><video id="vid" controls playsinline></video></div>
+ <video id="friend" autoplay playsinline></video>
+ <div id="chat"><div id="log"></div><form id="form"><input id="msg" placeholder="Message" autocomplete="off"><button>Send</button></form></div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $=id=>document.getElementById(id), vid=$('vid');
+const room=new URLSearchParams(location.search).get('room');
+let peer,conn,stream,player,ready=false,shared=null,screenCall=null,mode='file',quietUntil=0,lastT=0,lastAt=0;
+if(room) $('start').textContent='Join room';
+const status=t=>$('status').textContent=t;
+function log(t){const d=document.createElement('div');d.textContent=t;$('log').append(d);$('log').scrollTop=1e9}
+const send=m=>{if(conn&&conn.open)conn.send(m)};
+const quiet=()=>quietUntil=Date.now()+1500;
+
+async function getCam(){
+ try{return await navigator.mediaDevices.getUserMedia({video:{width:320,height:240,frameRate:15},audio:{echoCancellation:true}})}
+ catch(e){log('Camera/mic not available. Chat and sync still work.')}
+}
+function onCall(call){call.on('stream',s=>{$('friend').srcObject=s;$('friend').play().catch(()=>log('Tap the friend video to start it.'))})}
+$('friend').onclick=()=>$('friend').play();
+function wire(c){
+ conn=c;
+ c.on('open',()=>{status('Connected');if(room){if(stream)onCall(peer.call(c.peer,stream));else send({t:'callme'})}});
+ c.on('data',receive);
+ c.on('close',()=>{stopShare();status('Friend left');conn=null});
+}
+$('start').onclick=async()=>{
+ $('start').disabled=true;status('Starting...');
+ stream=await getCam();
+ peer=new Peer();
+ peer.on('error',e=>{status('Error: '+e.type);$('start').disabled=false});
+ peer.on('open',id=>{
+  if(room){wire(peer.connect(room,{reliable:true}));return}
+  const link=location.origin+location.pathname+'?room='+id;
+  log('Send this link to your friend only: '+link);
+  if(navigator.clipboard)navigator.clipboard.writeText(link).catch(()=>{});
+  status('Waiting for friend');
+ });
+ // only one friend per room
+ peer.on('connection',c=>{if(room||(conn&&conn.open)){c.close();return}wire(c)});
+ peer.on('call',call=>{if(!conn||call.peer!==conn.peer){call.close();return}if(call.metadata==='screen'){showScreen(call);return}call.answer(stream);onCall(call)});
+};
+
+const now=()=>mode==='yt'?(ready?player.getCurrentTime():0):vid.currentTime;
+const playing=()=>mode==='yt'?(ready&&player.getPlayerState()===1):!vid.paused;
+function sendState(){if(Date.now()>quietUntil)send({t:'state',mode,time:now(),playing:playing()})}
+['play','pause','seeked'].forEach(e=>vid.addEventListener(e,()=>{if(mode==='file')sendState()}));
+
+function showFile(){stopShare();vid.srcObject=null;mode='file';vid.style.display='';if(player){player.destroy();player=null;ready=false}}
+function showYT(id){
+ showFile();mode='yt';vid.pause();vid.style.display='none';quiet();
+ if(!window.YT||!YT.Player){log('YouTube is still loading, press Load again.');return}
+ const d=document.createElement('div');d.id='ytbox';$('stage').append(d);
+ player=new YT.Player('ytbox',{width:'100%',height:'100%',videoId:id,playerVars:{playsinline:1,rel:0},events:{
+  onReady:()=>ready=true,
+  onStateChange:e=>{if(e.data===1||e.data===2)sendState()}}});
+}
+// YouTube has no seek event, so watch for jumps
+setInterval(()=>{if(mode!=='yt'||!ready)return;const t=now(),at=Date.now();
+ const expected=lastT+(playing()?(at-lastAt)/1000:0);
+ if(lastAt&&Math.abs(t-expected)>2)sendState();lastT=t;lastAt=at},1000);
+
+$('load').onclick=()=>{
+ const m=$('yt').value.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/);
+ if(!m){log('That does not look like a YouTube link.');return}
+ showYT(m[1]);send({t:'yt',id:m[1]});
+};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;showFile();quiet();vid.src=URL.createObjectURL(f);send({t:'file',name:f.name})};
+vid.onerror=()=>log('This browser cannot play that file. Try MP4.');
+function stopShare(){
+ if(!shared)return;
+ shared.getTracks().forEach(t=>t.stop());shared=null;
+ if(screenCall)screenCall.close();screenCall=null;
+ vid.srcObject=null;vid.muted=false;$('share').textContent='Share tab';send({t:'stopshare'});
+}
+function showScreen(call){
+ showFile();mode='screen';screenCall=call;call.answer();
+ call.on('stream',s=>{vid.srcObject=s;vid.play().catch(()=>log('Press play to watch the shared tab.'))});
+}
+$('share').onclick=async()=>{
+ if(shared){stopShare();showFile();return}
+ if(!conn||!conn.open){log('Connect to your friend first.');return}
+ if(!navigator.mediaDevices.getDisplayMedia){log('This device cannot share its screen. Use a laptop.');return}
+ let s;try{s=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:24,height:{max:720}},audio:true})}catch(e){return}
+ showFile();mode='screen';shared=s;vid.removeAttribute('src');vid.muted=true;vid.srcObject=s;vid.play();
+ $('share').textContent='Stop sharing';
+ screenCall=peer.call(conn.peer,s,{metadata:'screen'});
+ s.getVideoTracks()[0].onended=()=>{stopShare();showFile()};
+ if(!s.getAudioTracks().length)log('No sound is being shared. Share a browser tab and tick "Share tab audio".');
+};
+$('sync').onclick=()=>{quietUntil=0;sendState()};
+
+function receive(m){
+ if(m.t==='chat')log('Friend: '+String(m.text));
+ else if(m.t==='stopshare'){showFile()}
+ else if(m.t==='callme'){if(stream&&!room)onCall(peer.call(conn.peer,stream))}
+ else if(m.t==='yt'){if(/^[\w-]{11}$/.test(m.id))showYT(m.id)}
+ else if(m.t==='file'){showFile();log('Friend opened "'+m.name+'". Choose the same file, then ask them to press Sync.')}
+ else if(m.t==='state'){
+  if(m.mode!==mode)return;
+  quiet();
+  if(mode==='yt'){
+   if(!ready)return;
+   if(Math.abs(now()-m.time)>1)player.seekTo(m.time,true);
+   m.playing?player.playVideo():player.pauseVideo();
+   lastT=m.time;lastAt=Date.now();
+  }else{
+   if(Math.abs(now()-m.time)>1)vid.currentTime=m.time;
+   if(m.playing)vid.play().catch(()=>log('Press play once to allow syncing.'));else vid.pause();
+  }
+ }
+}
+$('form').onsubmit=e=>{e.preventDefault();const t=$('msg').value.trim();if(!t)return;
+ if(!conn||!conn.open){log('Not connected yet.');return}send({t:'chat',text:t});log('You: '+t);$('msg').value=''};
+function toggle(btn,kind,name){$(btn).onclick=()=>{const tr=stream&&stream.getTracks().find(t=>t.kind===kind);if(!tr)return;
+ tr.enabled=!tr.enabled;$(btn).textContent=name+(tr.enabled?' off':' on')}}
+toggle('cam','video','Camera');toggle('mic','audio','Mic');
+</script></body></html>
