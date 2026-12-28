@@ -45,27 +45,47 @@ async function getCam(){
 }
 function onCall(call){call.on('stream',s=>{$('friend').srcObject=s;$('friend').play().catch(()=>log('Tap the friend video to start it.'))})}
 $('friend').onclick=()=>$('friend').play();
+let camReady;
+// keeps the same ID after a refresh, so links and rejoining keep working
+function myId(){const k=room?'guest-'+room:'host';let id;
+ try{id=sessionStorage.getItem(k)}catch(e){}
+ if(!id){id='mn-'+Array.from(crypto.getRandomValues(new Uint8Array(12)),x=>x.toString(16).padStart(2,'0')).join('');try{sessionStorage.setItem(k,id)}catch(e){}}
+ return id}
 function wire(c){
  conn=c;
- c.on('open',()=>{status('Connected');if(room){if(stream)onCall(peer.call(c.peer,stream));else send({t:'callme'})}});
+ c.on('open',async()=>{status('Connected');if(!room)return;await camReady;if(conn!==c)return;
+  if(stream)onCall(peer.call(c.peer,stream));else send({t:'callme'})});
  c.on('data',receive);
- c.on('close',()=>{stopShare();status('Friend left');conn=null});
+ c.on('close',()=>{if(conn!==c)return;stopShare();status('Friend left');conn=null});
 }
-$('start').onclick=async()=>{
- $('start').disabled=true;status('Starting...');
- stream=await getCam();
- peer=new Peer();
- peer.on('error',e=>{status('Error: '+e.type);$('start').disabled=false});
- peer.on('open',id=>{
-  if(room){wire(peer.connect(room,{reliable:true}));return}
-  const link=location.origin+location.pathname+'?room='+id;
+function connect(){
+ peer=new Peer(myId());
+ const slow=setTimeout(()=>status('Cannot reach the connection service. Turn off VPN/ad blocker or change network.'),15000);
+ peer.on('error',e=>{clearTimeout(slow);
+  if(e.type==='unavailable-id'){status('Reopening room, please wait...');peer.destroy();setTimeout(connect,3000);return}
+  status(e.type==='peer-unavailable'?'Room not found. Ask for a new link.':'Error: '+e.type);$('start').disabled=false});
+ peer.on('open',()=>{clearTimeout(slow);
+  if(room){status('Reaching your friend...');const c=peer.connect(room,{reliable:true});wire(c);
+   setTimeout(()=>{if(conn===c&&!c.open){status('Network blocked the direct link. Try another network, then press Join again.');$('start').disabled=false}},20000);return}
+  const link=location.origin+location.pathname+'?room='+peer.id;
   log('Send this link to your friend only: '+link);
   if(navigator.clipboard)navigator.clipboard.writeText(link).catch(()=>{});
   status('Waiting for friend');
  });
- // only one friend per room
- peer.on('connection',c=>{if(room||(conn&&conn.open)){c.close();return}wire(c)});
- peer.on('call',call=>{if(!conn||call.peer!==conn.peer){call.close();return}if(call.metadata==='screen'){showScreen(call);return}call.answer(stream);onCall(call)});
+ // one friend per room; the same friend may rejoin
+ peer.on('connection',c=>{if(room||(conn&&conn.open&&conn.peer!==c.peer)){c.close();return}
+  const old=conn;wire(c);if(old)old.close()});
+ peer.on('call',async call=>{if(!conn||call.peer!==conn.peer){call.close();return}
+  if(call.metadata==='screen'){showScreen(call);return}
+  await camReady;call.answer(stream);onCall(call)});
+}
+$('start').onclick=()=>{
+ if(!window.Peer){status('Connection code did not load. Check network or ad blocker, then reload.');return}
+ $('start').disabled=true;status('Connecting...');
+ if(peer)peer.destroy();
+ // camera permission no longer holds up the connection
+ camReady=camReady&&stream?camReady:getCam().then(x=>stream=x);
+ connect();
 };
 
 const now=()=>mode==='yt'?(ready?player.getCurrentTime():0):vid.currentTime;
@@ -120,7 +140,7 @@ $('sync').onclick=()=>{quietUntil=0;sendState()};
 function receive(m){
  if(m.t==='chat')log('Friend: '+String(m.text));
  else if(m.t==='stopshare'){showFile()}
- else if(m.t==='callme'){if(stream&&!room)onCall(peer.call(conn.peer,stream))}
+ else if(m.t==='callme'){if(!room)camReady.then(()=>{if(stream&&conn)onCall(peer.call(conn.peer,stream))})}
  else if(m.t==='yt'){if(/^[\w-]{11}$/.test(m.id))showYT(m.id)}
  else if(m.t==='file'){showFile();log('Friend opened "'+m.name+'". Choose the same file, then ask them to press Sync.')}
  else if(m.t==='state'){
